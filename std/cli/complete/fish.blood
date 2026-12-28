@@ -1,25 +1,17 @@
 /// Fish completion script generator for `std/cli/complete.blood`.
 namespace cli
 
-/// Whether `child` is a non-default command whose nearest non-default ancestor (walking through
-/// any `default_sub` chain via `visible_cmd`) is `cmd`. Includes hidden subcommands so they still
-/// scope parent completions, matching `has_children`.
-priv fn fish_child_of(s: cli.Spec, child: u64, cmd: u64) -> bool {
-    !s.cmds[child].is_default && visible_cmd(s, s.cmds[child].parent) == cmd
-}
-
-/// The fish `complete` condition for `cmd`: `.None` on a flat root without subcommands (including
-/// under its `default_sub` chain), before any subcommand on a root that has them, and for deeper
-/// commands every non-root, non-default path segment (with aliases) and none of `cmd`'s non-default
-/// children (including children attached to its `default_sub` chain, skipping spellings already on
-/// the path to avoid self-contradiction). [[cli.cmpl_fish_eval]] escapes each name for the TAB-time
-/// evaluation fish gives the condition.
+/// The fish `complete` condition for `cmd`: `__fish_use_subcommand` on a root with direct named
+/// children; `.None` on a flat root with no named children (even under its `default_sub` chain);
+/// and otherwise every non-root, non-default path segment (with aliases) and none of `cmd`'s
+/// non-default children (including children attached to its `default_sub` chain, skipping
+/// spellings already on the path to avoid self-contradiction). Excluding nested child names on a
+/// root without direct children keeps root and default flags offered after the operand that enters
+/// the default action. [[cli.cmpl_fish_eval]] escapes each name for the TAB-time evaluation fish
+/// gives the condition.
 priv fn fish_condition(s: cli.Spec, cmd: u64) -> Option<str> {
-    if cmd == 0 {
-        for i in 1..s.cmds.len() {
-            if fish_child_of(s, i, 0) { return .Some("__fish_use_subcommand") }
-        }
-        return .None
+    if cmd == 0 && has_children(s, 0) {
+        return .Some("__fish_use_subcommand")
     }
     let out = ""
     let path_names: Vec<str> = []
@@ -36,7 +28,7 @@ priv fn fish_condition(s: cli.Spec, cmd: u64) -> Option<str> {
     }
     let kids: Vec<str> = []
     for i in 1..s.cmds.len() {
-        if fish_child_of(s, i, cmd) {
+        if !s.cmds[i].is_default && visible_cmd(s, s.cmds[i].parent) == cmd {
             if !path_names.contains(s.cmds[i].name) {
                 cmpl_push(mut kids, cmpl_fish_eval(s.cmds[i].name))
             }
@@ -48,13 +40,14 @@ priv fn fish_condition(s: cli.Spec, cmd: u64) -> Option<str> {
         }
     }
     if !kids.is_empty() {
-        out.push("; and not __fish_seen_subcommand_from")
+        if !out.is_empty() { out.push("; and ") }
+        out.push("not __fish_seen_subcommand_from")
         for k in kids {
             out.push(" ")
             out.push(k)
         }
     }
-    .Some(out)
+    if out.is_empty() { .None } else { .Some(out) }
 }
 
 /// The fish arguments that complete an option's (or positional's) value: one ` -a '<words>'`
@@ -137,12 +130,13 @@ priv fn fish_entries(s: cli.Spec, cmd: u64) -> str {
     let out: str = ""
     let prog = s.cmds[0].name
     let head: str = "complete -c '${cmpl_fish(prog)}'"
-    let pos_head: str = if fish_condition(s, cmd) is .Some(cond) {
+    // Keep `-f` on hinted positionals from hiding files on later slots of root.
+    let pos_head: str = if cmd == 0 { "$head -n '__fish_use_subcommand'" } else { "" }
+    if fish_condition(s, cmd) is .Some(cond) {
         head.push(" -n '$cond'")
-        head.clone()
-    } else {
-        // Keep `-f` on hinted positionals from hiding files on later slots of a flat root.
-        "$head -n '__fish_use_subcommand'"
+    }
+    if cmd != 0 {
+        pos_head = head.clone()
     }
     let path = cmd_path_ids(s, cmd)
     for idx in cmpl_cmd_positionals(s, cmd) {
