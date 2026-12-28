@@ -438,6 +438,13 @@ pub struct LineBreak {
 /// - Spaces that end the text stay on its last line when they fit and are dropped when not.
 ///   Spaces that start a line are kept, as many as fit; if the immediately following word alone
 ///   fits within `max_cols`, it starts on the next line instead of being split mid-word.
+/// - A zero-width space (`U+200B`) after visible content provides a break opportunity and is
+///   omitted at the break (kept when the line fits). Adjacent CJK ideographs and kana may break
+///   between clusters (and at CJK/non-CJK boundaries, or after `U+3000` kept on the ending line),
+///   avoiding breaks before closing/nonstarter punctuation (including `U+2026`, `U+301C`,
+///   `U+303B`, `U+30FB`, small kana, and ASCII closing punctuation), after opening brackets, or
+///   adjacent to quotation marks (LB19) and glue scalars (`U+00A0`, `U+202F`, `U+2060`, `U+FEFF`)
+///   when an earlier break exists.
 /// - A word wider than the line breaks after its last grapheme cluster that fits (UAX #29), and
 ///   a cluster wider than the line takes a line to itself (dropping any immediately following run
 ///   of standalone spaces so no spurious blank/space line is emitted).
@@ -459,30 +466,164 @@ priv fn at_wrap_end(s: str, i: u64, limit: u64, stop_at_nl: bool) -> bool {
     }
 }
 
+/// Coarse UAX #14 line-break class for `wrap_break_inner` and `word_fits_alone`.
+@derive(std.Eq, Copy)
+priv enum WrapClass {
+    Other,
+    Space,
+    Zwsp,
+    Quote,
+    Glue,
+    Cjk,
+    CjkOpen,
+    CjkClose,
+    CjkSpace,
+    AsciiOpen,
+    AsciiClose,
+}
+
+/// Quotation marks (UAX #14 QU/LB19, plus low-9 and fullwidth quotes) kept attached next to CJK.
+priv fn is_wrap_quote(c: u32) -> bool {
+    c == 0x00AB || c == 0x00BB || (c >= 0x2018 && c <= 0x201F)
+        || c == 0x2039 || c == 0x203A || c == 0xFF02 || c == 0xFF07
+}
+
+/// UAX #14 no-break / word-joiner glue (NBSP, NNBSP, WJ, ZWNBSP).
+priv fn is_wrap_glue(c: u32) -> bool {
+    c == 0x00A0 || c == 0x202F || c == 0x2060 || c == 0xFEFF
+}
+
+priv fn is_cjk_open(c: u32) -> bool {
+    c == 0x3008 || c == 0x300A || c == 0x300C || c == 0x300E
+        || c == 0x3010 || c == 0x3014 || c == 0x3016 || c == 0x3018
+        || c == 0x301A || c == 0x301D
+        || c == 0xFF08 || c == 0xFF3B || c == 0xFF5B || c == 0xFF5F
+        || c == 0xFF62
+}
+
+priv fn is_small_kana(c: u32) -> bool {
+    c == 0x3041 || c == 0x3043 || c == 0x3045 || c == 0x3047 || c == 0x3049
+        || c == 0x3063 || c == 0x3083 || c == 0x3085 || c == 0x3087
+        || c == 0x308E || c == 0x3095 || c == 0x3096
+        || c == 0x30A1 || c == 0x30A3 || c == 0x30A5 || c == 0x30A7 || c == 0x30A9
+        || c == 0x30C3 || c == 0x30E3 || c == 0x30E5 || c == 0x30E7
+        || c == 0x30EE || c == 0x30F5 || c == 0x30F6
+}
+
+/// Closing CJK punctuation and nonstarters (UAX #14 CL/EX/IS/NS, including U+301C,
+/// U+303B, U+30FB, small kana, and iteration marks) that must not start a wrapped line when an
+/// earlier break fits.
+priv fn is_cjk_close(c: u32) -> bool {
+    c == 0x3001 || c == 0x3002 || c == 0x3005 || c == 0x3009
+        || c == 0x300B || c == 0x300D || c == 0x300F || c == 0x3011
+        || c == 0x3015 || c == 0x3017 || c == 0x3019 || c == 0x301B
+        || c == 0x301C || c == 0x301E || c == 0x301F || c == 0x303B
+        || (c >= 0x3099 && c <= 0x309E) || c == 0x30A0
+        || (c >= 0x30FB && c <= 0x30FE) || is_small_kana(c)
+        || c == 0xFF01 || c == 0xFF09 || c == 0xFF0C || c == 0xFF0E
+        || c == 0xFF1A || c == 0xFF1B || c == 0xFF1F || c == 0xFF3D
+        || c == 0xFF5D || c == 0xFF60 || c == 0xFF61
+        || (c >= 0xFF63 && c <= 0xFF65)
+}
+
+priv fn is_cjk_ideograph(c: u32) -> bool {
+    c == 0x3007 || c == 0x309F || c == 0x30FF
+        || (c >= 0x3041 && c <= 0x3096)
+        || (c >= 0x30A1 && c <= 0x30FA)
+        || (c >= 0x3400 && c <= 0x4DBF)
+        || (c >= 0x4E00 && c <= 0x9FFF)
+        || (c >= 0xF900 && c <= 0xFAFF)
+        || (c >= 0x20000 && c <= 0x2FA1F)
+        || (c >= 0x30000 && c <= 0x323AF)
+}
+
+@inline
+priv fn classify_ascii_byte(b: u8) -> WrapClass {
+    if b == '"' || b == '\'' {
+        .Quote
+    } else if b == '(' || b == '[' || b == '{' {
+        .AsciiOpen
+    } else if b == '.' || b == ',' || b == ';' || b == ':' || b == '!'
+        || b == '?' || b == ')' || b == ']' || b == '}' {
+        .AsciiClose
+    } else {
+        .Other
+    }
+}
+
+priv fn classify_wrap_cluster(s: str, at: u64, cl_end: u64) -> WrapClass {
+    let c = std.text.decode_char_bounded(s, at, cl_end).c
+    if c < 0x80 {
+        classify_ascii_byte(c.to_u8())
+    } else if c == 0x200B && cl_end - at == 3 {
+        .Zwsp
+    } else if is_wrap_glue(c) {
+        .Glue
+    } else if is_wrap_quote(c) {
+        .Quote
+    } else if c == 0x2026 {
+        // Keep U+2026 attached after CJK without adding breaks inside ASCII `foo…bar` / `…foo`.
+        .AsciiClose
+    } else if c < 0x3000 {
+        .Other
+    } else if c == 0x3000 {
+        .CjkSpace
+    } else if is_cjk_open(c) {
+        .CjkOpen
+    } else if is_cjk_close(c) {
+        .CjkClose
+    } else if is_cjk_ideograph(c) {
+        .Cjk
+    } else {
+        .Other
+    }
+}
+
+@inline
+priv fn classify_cluster_at(s: str, at: u64, cl_end: u64, fast: u64, b: u8) -> WrapClass {
+    if fast == 1 { classify_ascii_byte(b) } else { classify_wrap_cluster(s, at, cl_end) }
+}
+
+priv fn can_break_cjk(prev: WrapClass, curr: WrapClass) -> bool {
+    ((prev is .Cjk | .CjkClose) && (curr is .Cjk | .CjkOpen | .Other | .AsciiOpen))
+        || ((prev is .Other | .AsciiClose) && (curr is .Cjk | .CjkOpen))
+        || (prev is .CjkSpace && !(curr is .CjkClose | .CjkSpace | .AsciiClose | .Quote | .Glue))
+}
+
 /// Whether the remainder of the non-space word at `from` (with `start_w <= max_cols` cells already
-/// counted) fits within `max_cols` cells, stopping at the first standalone ASCII space, wrap end,
-/// or width overflow.
-priv fn word_fits_alone(s: str, from: u64, limit: u64, start_w: u64, max_cols: u64, method: WidthMethod, stop_at_nl: bool) -> bool {
+/// counted, ending on `start_cls`) fits within `max_cols` cells, stopping at the first standalone
+/// ASCII space, `U+200B`, CJK break boundary, wrap end, or width overflow.
+priv fn word_fits_alone(
+    s: str,
+    from: u64,
+    limit: u64,
+    start_w: u64,
+    start_cls: WrapClass,
+    max_cols: u64,
+    method: WidthMethod,
+    stop_at_nl: bool,
+) -> bool {
     let p: u64 = from
     let w: u64 = start_w
+    let prev_cls = start_cls
     while !at_wrap_end(s, p, limit, stop_at_nl) {
         let b: u8 = s.byte(p)
         if b == ' ' && is_standalone_space(s, p, limit) {
             return true
         }
         let fast: u64 = ui_plain_nonspace_len(s, p, limit, b)
-        if fast != 0u64 {
-            if 1u64 > max_cols - w {
-                return false
-            }
-            w += 1u64
-            p += fast
-            continue
+        let cl_end: u64 = if fast != 0 {
+            p + fast
+        } else {
+            std.text.cluster_bounded(s, p, limit).end
         }
-        let cl_end: u64 = std.text.cluster_bounded(s, p, limit).end
         if cl_end <= p { return true }
-        let cw: u64 = if cl_end - p == 1u64 && b >= ' ' && b < 127u8 {
-            1u64
+        let cls = classify_cluster_at(s, p, cl_end, fast, b)
+        if cls is .Zwsp || can_break_cjk(prev_cls, cls) {
+            return true
+        }
+        let cw: u64 = if fast != 0 || (cl_end - p == 1 && b >= ' ' && b < 127) {
+            1
         } else {
             cluster_width_with(s, p, cl_end, method)
         }
@@ -491,6 +632,7 @@ priv fn word_fits_alone(s: str, from: u64, limit: u64, start_w: u64, max_cols: u
         }
         w += cw
         p = cl_end
+        prev_cls = cls
     }
     true
 }
@@ -511,22 +653,30 @@ priv fn wrap_break_inner(s: str, start: u64, limit_raw: u64, max_cols: u64, meth
         break_end: u64 = start,
         break_next: u64 = start,
         break_col: u64 = 0,
-        indent_break: bool = false
+        indent_break: bool = false,
+        prev_cls: WrapClass = .Space
     ) {
         if at_wrap_end(s, i, limit, stop_at_nl) {
             break ui.tokens.LineBreak { end: i, next: i, cols: col }
         } else if s.byte(i) == ' ' && is_standalone_space(s, i, limit) {
             let sp_end: u64 = if col == 0 { spaces_end_capped(s, i, limit, max_cols) } else { spaces_end(s, i, limit) }
             let fits: bool = (sp_end - i) <= max_cols - col
+            let end_before = if prev_cls is .Zwsp && has_break { break_end } else { i }
+            let col_before = if prev_cls is .Zwsp && has_break { break_col } else { col }
             if fits && at_wrap_end(s, sp_end, limit, stop_at_nl) {
-                continue(sp_end, col + (sp_end - i), has_break, break_end, break_next, break_col, indent_break)
+                let next_col = col + (sp_end - i)
+                continue(
+                    sp_end, next_col, has_break, break_end, break_next, break_col,
+                    indent_break, .Space,
+                )
             } else if fits && col == 0 {
                 let sp_w: u64 = sp_end - i
-                continue(sp_end, sp_w, true, sp_end, sp_end, sp_w, true)
+                continue(sp_end, sp_w, true, sp_end, sp_end, sp_w, true, .Space)
             } else if fits {
-                continue(sp_end, col + (sp_end - i), true, i, sp_end, col, false)
+                let next_col = col + (sp_end - i)
+                continue(sp_end, next_col, true, end_before, sp_end, col_before, false, .Space)
             } else if col > 0 {
-                break ui.tokens.LineBreak { end: i, next: sp_end, cols: col }
+                break ui.tokens.LineBreak { end: end_before, next: sp_end, cols: col_before }
             } else {
                 break ui.tokens.LineBreak { end: i + max_cols, next: i + max_cols, cols: max_cols }
             }
@@ -543,13 +693,38 @@ priv fn wrap_break_inner(s: str, start: u64, limit_raw: u64, max_cols: u64, meth
             } else {
                 cluster_width_with(s, i, cl_end, method)
             }
+            let cls = classify_cluster_at(s, i, cl_end, fast, b)
+            let hb = has_break
+            let be = break_end
+            let bn = break_next
+            let bc = break_col
+            let ib = indent_break
+            if cls is .Zwsp {
+                if col > 0 {
+                    if !(prev_cls is .Zwsp | .Space) || !hb {
+                        be = i
+                        bc = col
+                        ib = false
+                    }
+                    bn = cl_end
+                    hb = true
+                }
+            } else if col > 0 && can_break_cjk(prev_cls, cls) {
+                hb = true
+                be = i
+                bn = i
+                bc = col
+                ib = false
+            }
             if cw <= max_cols - col {
-                continue(cl_end, col + cw, has_break, break_end, break_next, break_col, indent_break)
-            } else if has_break && !indent_break {
-                break ui.tokens.LineBreak { end: break_end, next: break_next, cols: break_col }
-            } else if has_break && cw <= max_cols - (col - break_col)
-                && word_fits_alone(s, cl_end, limit, (col - break_col) + cw, max_cols, method, stop_at_nl) {
-                break ui.tokens.LineBreak { end: break_end, next: break_next, cols: break_col }
+                continue(cl_end, col + cw, hb, be, bn, bc, ib, cls)
+            } else if hb && !ib {
+                break ui.tokens.LineBreak { end: be, next: bn, cols: bc }
+            } else if hb && cw <= max_cols - (col - bc)
+                && word_fits_alone(
+                    s, cl_end, limit, (col - bc) + cw, cls, max_cols, method, stop_at_nl,
+                ) {
+                break ui.tokens.LineBreak { end: be, next: bn, cols: bc }
             } else if col == 0 {
                 let next: u64 = spaces_end(s, cl_end, limit)
                 break ui.tokens.LineBreak { end: cl_end, next, cols: cw }
